@@ -4,6 +4,11 @@
 # died on the Sep 2026 reboot (and /tmp was wiped), so the report failed.
 #
 # Only bridge lines are kept, so the log grows ~1 line/min at most.
+#
+# Watches eth0 only. With no device argument nethogs also watches Docker's
+# short-lived veth interfaces and logs "Error dispatching for device vethX:
+# The interface disappeared" ~1,800 times a minute to the journal/syslog
+# (filled ~6 GB of /var/log in Nov 2026). All bridge traffic leaves via eth0.
 
 [Unit]
 Description=Log WhatsApp bridge bandwidth via nethogs
@@ -12,7 +17,7 @@ Wants=network-online.target
 
 [Service]
 User=root
-ExecStart=/bin/sh -c 'exec /usr/sbin/nethogs -t -d 60 | grep --line-buffered "^node /opt/whatsapp-bridge/index.js/" >> /var/log/nethogs-wa.log'
+ExecStart=/bin/sh -c 'exec /usr/sbin/nethogs -t -d 60 eth0 | grep --line-buffered "^node /opt/whatsapp-bridge/index.js/" >> /var/log/nethogs-wa.log'
 Restart=always
 RestartSec=30
 
