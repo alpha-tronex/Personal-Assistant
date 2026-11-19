@@ -15,8 +15,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 
@@ -25,6 +25,7 @@ import yaml
 from .config import BACKEND_ROOT, get_settings
 from .db import init_db, session_scope
 from .demo import generate_sample_brief, reset_demo_data, with_banner
+from .features import require_feature
 from .log_redaction import configure_logging
 from .models import AppSetting, Brief, Reminder, Run, YoutubeChannel
 from .routers.login import require_login
@@ -71,15 +72,21 @@ def start_background_jobs() -> None:
         start_scheduler()  # demo: nightly reset only, never the real brief
         return
     _seed_defaults()
-    start_scheduler()
-    start_poller()
+    if settings.feature_enabled("brief"):
+        start_scheduler()
+    if settings.feature_enabled("whatsapp"):
+        start_poller()  # Telegram long-poll: WhatsApp reply approvals
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging(settings.app_log_level)
     start_background_jobs()
-    logger.info("Agentic app started%s.", " in DEMO mode" if settings.demo_mode else "")
+    logger.info(
+        "Agentic app started%s (features: %s).",
+        " in DEMO mode" if settings.demo_mode else "",
+        settings.features,
+    )
     try:
         yield
     finally:
@@ -91,9 +98,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Personal Assistant — Morning Brief", lifespan=lifespan)
 app.middleware("http")(require_login)
 app.include_router(login_router)
-app.include_router(whatsapp_router)
-app.include_router(reauth_router)
-app.include_router(projects_router)
+app.include_router(whatsapp_router, dependencies=[Depends(require_feature("whatsapp"))])
+app.include_router(reauth_router, dependencies=[Depends(require_feature("brief"))])
+app.include_router(projects_router, dependencies=[Depends(require_feature("projects"))])
+
+# Morning brief, reminders, Gmail/YouTube settings and the /settings page.
+# Included at the bottom of this file, once its routes are registered.
+brief = APIRouter(dependencies=[Depends(require_feature("brief"))])
 
 
 @app.get("/favicon.svg", include_in_schema=False)
@@ -102,8 +113,24 @@ def favicon() -> FileResponse:
 
 
 @app.get("/")
-def root() -> RedirectResponse:
-    return RedirectResponse(url="/settings")
+def root() -> Response:
+    if settings.feature_enabled("brief"):
+        return RedirectResponse(url="/settings")
+    return HTMLResponse(_FEATURES_OFF_HTML)
+
+
+_FEATURES_OFF_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Personal Assistant</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0d0d;
+color:#e5e5e5;max-width:560px;margin:3rem auto;padding:0 1rem;line-height:1.5}
+a{color:#0a84ff}small{color:#666}</style></head><body>
+<h1>Personal Assistant</h1>
+<p>Only the WhatsApp bridge is switched on. The morning brief, settings and projects
+dashboard are off (set <code>FEATURES</code> in the server's <code>.env</code> to turn them back on).</p>
+<p><a href="/logout">Sign out</a></p>
+</body></html>"""
 
 
 @app.get("/healthz")
@@ -111,7 +138,7 @@ def healthz() -> dict[str, str | datetime]:
     return {"status": "ok", "now": datetime.utcnow(), "version": settings.git_sha}
 
 
-@app.post("/run-now")
+@brief.post("/run-now")
 def run_now(background_tasks: BackgroundTasks) -> dict[str, str]:
     """Kick off a morning brief immediately. Returns immediately; work runs in background."""
     if settings.demo_mode:
@@ -121,7 +148,7 @@ def run_now(background_tasks: BackgroundTasks) -> dict[str, str]:
     return {"status": "scheduled", "message": "Brief is being generated in the background."}
 
 
-@app.post("/demo/brief", include_in_schema=False)
+@brief.post("/demo/brief", include_in_schema=False)
 def demo_brief() -> RedirectResponse:
     """Demo banner button: build a sample brief and show it. Demo mode only."""
     if not settings.demo_mode:
@@ -129,7 +156,7 @@ def demo_brief() -> RedirectResponse:
     return RedirectResponse(f"/history/{generate_sample_brief()}", status_code=303)
 
 
-@app.get("/history")
+@brief.get("/history")
 def history(limit: int = 20) -> JSONResponse:
     with session_scope() as s:
         rows = s.execute(select(Run).order_by(desc(Run.started_at)).limit(limit)).scalars().all()
@@ -147,7 +174,7 @@ def history(limit: int = 20) -> JSONResponse:
     return JSONResponse(out)
 
 
-@app.get("/history/{run_id}", response_class=HTMLResponse)
+@brief.get("/history/{run_id}", response_class=HTMLResponse)
 def history_one(run_id: int) -> HTMLResponse:
     with session_scope() as s:
         run = s.get(Run, run_id)
@@ -207,7 +234,7 @@ def _reminder_dict(r: Reminder) -> dict:
     }
 
 
-@app.get("/reminders")
+@brief.get("/reminders")
 def list_reminders() -> JSONResponse:
     with session_scope() as s:
         rows = s.execute(select(Reminder).order_by(Reminder.created_at)).scalars().all()
@@ -215,7 +242,7 @@ def list_reminders() -> JSONResponse:
     return JSONResponse(out)
 
 
-@app.post("/reminders", status_code=201)
+@brief.post("/reminders", status_code=201)
 def create_reminder(body: ReminderIn) -> JSONResponse:
     if body.frequency not in ("daily", "weekly", "monthly"):
         raise HTTPException(422, "frequency must be daily, weekly, or monthly")
@@ -235,7 +262,7 @@ def create_reminder(body: ReminderIn) -> JSONResponse:
     return JSONResponse(out, status_code=201)
 
 
-@app.patch("/reminders/{reminder_id}")
+@brief.patch("/reminders/{reminder_id}")
 def patch_reminder(reminder_id: int, body: ReminderPatch) -> JSONResponse:
     with session_scope() as s:
         r = s.get(Reminder, reminder_id)
@@ -246,7 +273,7 @@ def patch_reminder(reminder_id: int, body: ReminderPatch) -> JSONResponse:
     return JSONResponse(out)
 
 
-@app.delete("/reminders/{reminder_id}", status_code=204)
+@brief.delete("/reminders/{reminder_id}", status_code=204)
 def delete_reminder(reminder_id: int) -> None:
     with session_scope() as s:
         r = s.get(Reminder, reminder_id)
@@ -259,7 +286,7 @@ def delete_reminder(reminder_id: int) -> None:
 # Feature flags — gmail / youtube on/off
 # ---------------------------------------------------------------------------
 
-@app.get("/settings/flags")
+@brief.get("/settings/flags")
 def get_flags() -> JSONResponse:
     with session_scope() as s:
         rows = s.execute(select(AppSetting)).scalars().all()
@@ -274,7 +301,7 @@ class FlagPatch(BaseModel):
     value: bool
 
 
-@app.patch("/settings/flags/{key}")
+@brief.patch("/settings/flags/{key}")
 def set_flag(key: str, body: FlagPatch) -> JSONResponse:
     if key not in ("gmail_enabled", "youtube_enabled"):
         raise HTTPException(422, "unknown flag")
@@ -295,7 +322,7 @@ class ChannelIn(BaseModel):
     handle: str
 
 
-@app.get("/channels")
+@brief.get("/channels")
 def list_channels() -> JSONResponse:
     with session_scope() as s:
         rows = s.execute(select(YoutubeChannel).order_by(YoutubeChannel.added_at)).scalars().all()
@@ -307,7 +334,7 @@ class ChannelPatch(BaseModel):
     enabled: bool
 
 
-@app.patch("/channels/{channel_id}")
+@brief.patch("/channels/{channel_id}")
 def patch_channel(channel_id: int, body: ChannelPatch) -> JSONResponse:
     with session_scope() as s:
         ch = s.get(YoutubeChannel, channel_id)
@@ -318,7 +345,7 @@ def patch_channel(channel_id: int, body: ChannelPatch) -> JSONResponse:
     return JSONResponse(out)
 
 
-@app.post("/channels", status_code=201)
+@brief.post("/channels", status_code=201)
 def add_channel(body: ChannelIn) -> JSONResponse:
     handle = body.handle.strip()
     if not handle:
@@ -334,7 +361,7 @@ def add_channel(body: ChannelIn) -> JSONResponse:
     return JSONResponse(out, status_code=201)
 
 
-@app.delete("/channels/{channel_id}", status_code=204)
+@brief.delete("/channels/{channel_id}", status_code=204)
 def delete_channel(channel_id: int) -> None:
     with session_scope() as s:
         ch = s.get(YoutubeChannel, channel_id)
@@ -789,9 +816,12 @@ _SETTINGS_HTML = """<!doctype html>
 </html>"""
 
 
-@app.get("/settings", response_class=HTMLResponse)
+@brief.get("/settings", response_class=HTMLResponse)
 def settings_portal() -> HTMLResponse:
     page = _SETTINGS_HTML
     if settings.demo_mode:  # no session in the demo, so no sign-out link
         page = page.replace('\n  <a class="projects-link" style="margin-left:0" href="/logout">Sign out</a>', "")
     return HTMLResponse(with_banner(page))
+
+
+app.include_router(brief)
