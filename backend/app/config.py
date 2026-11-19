@@ -11,6 +11,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Project root = the backend/ folder (one level up from app/)
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
+# Switchable parts of the app (see Settings.features):
+#   whatsapp — /whatsapp/* bridge endpoints + the Telegram approval poller
+#   brief    — morning brief (scheduler, /run-now, /history), reminders,
+#              Gmail/YouTube flags + channels, /settings page, Google /reauth
+#   projects — /projects dashboard
+FEATURE_NAMES = ("whatsapp", "brief", "projects")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -77,6 +84,25 @@ class Settings(BaseSettings):
     # Public demo instance (demo.alphatronex.com): sample data, no login, no
     # integrations. See app/demo.py.
     demo_mode: bool = Field(default=False, alias="DEMO_MODE")
+
+    # Which parts of the app are switched on: a comma-separated subset of
+    # FEATURE_NAMES, or "all". Anything left out is not scheduled, not polled
+    # and its routes return 404. Default: only the WhatsApp bridge (incoming
+    # DMs -> AI suggestion -> Telegram approval -> reply, plus bridge alerts).
+    features: str = Field(default="whatsapp", alias="FEATURES")
+
+    def feature_enabled(self, name: str) -> bool:
+        """True if `name` (one of FEATURE_NAMES) is switched on."""
+        if name not in FEATURE_NAMES:
+            raise ValueError(f"unknown feature {name!r}")
+        wanted = {f.strip().lower() for f in self.features.split(",") if f.strip()}
+        if "all" in wanted:
+            return True
+        if self.demo_mode and name != "whatsapp":
+            # The public demo only exists to show the brief/settings/projects
+            # UI on sample data; it never has WhatsApp or real integrations.
+            return True
+        return name in wanted
 
     def resolve_path(self, value: str) -> Path:
         """Resolve a possibly-relative path against the backend root."""

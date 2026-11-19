@@ -33,6 +33,8 @@ os.environ.update(
         # Low iteration count keeps tests fast; verify_password reads it from the hash.
         "ADMIN_PASSWORD_HASH": hash_password(TEST_PASSWORD, iterations=1_000),
         "SESSION_SECRET": "test-session-secret",
+        # Production defaults to WhatsApp only; tests cover every feature.
+        "FEATURES": "all",
     }
 )
 
