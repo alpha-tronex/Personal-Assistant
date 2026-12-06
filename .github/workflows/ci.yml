@@ -3,10 +3,26 @@ name: CI / CD
 # Checks run on every push and pull request. Production (the
 # personal-assistant container on the Hetzner box) is only updated from main,
 # and only after every check passes. See backend/deploy/README.md.
+#
+# Actions minutes: every private repo on the account shares one monthly
+# allowance, and when it runs out every run fails without starting, so nothing
+# deploys anywhere (FAIS lost four days of deploys to this in November 2026).
+# So a push or pull request that changes only Markdown or docs/ runs nothing:
+# nothing in the build, the tests or the audit reads those files, and nothing
+# deploys from them. If a Markdown file ever starts shipping or being read by a
+# test, re-include it below the negations (order matters). To redeploy after a
+# docs-only push, use Run workflow on the Actions tab.
 on:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**/*.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
 
 concurrency:
